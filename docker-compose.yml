@@ -1,0 +1,82 @@
+version: '3.8'
+
+services:
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  api-gateway:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+      - ./nginx_logs:/var/log/nginx
+    depends_on:
+      - customer_service
+      - inventory_service
+      - order_service
+      - payment_service
+      - shipping_service
+      - notification_service
+
+  customer_service:
+    build: ./customer_service
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./customer_service/data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  inventory_service:
+    build: ./inventory_service
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./inventory_service/data:/app/data
+
+  order_service:
+    build: ./order_service
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./order_service/data:/app/data
+
+  payment_service:
+    build: ./payment_service
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./payment_service/data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  shipping_service:
+    build: ./shipping_service
+    ports:
+      - "8004:8004"
+    volumes:
+      - ./shipping_service/data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  notification_service:
+    build: ./notification_service
+    ports:
+      - "8005:8005"
+    volumes:
+      - ./notification_service/data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy

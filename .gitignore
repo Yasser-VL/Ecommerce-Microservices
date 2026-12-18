@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# Runtime logs
+nginx_logs/*.log
+!nginx_logs/.gitkeep

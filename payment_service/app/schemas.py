@@ -1,16 +1,20 @@
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+
 
 class PaymentBase(BaseModel):
     order_id: int
-    amount: float
+    customer_id: int | None = None
+    amount: float = Field(ge=0)
     status: str = "pending"
+
 
 class PaymentCreate(PaymentBase):
     pass
 
+
 class PaymentUpdate(BaseModel):
-    status: Optional[str] = None
+    status: str | None = None
+
 
 class Payment(PaymentBase):
     id: int

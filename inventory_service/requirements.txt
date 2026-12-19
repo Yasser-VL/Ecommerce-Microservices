@@ -3,4 +3,3 @@ uvicorn==0.24.0
 sqlalchemy==2.0.23
 pydantic==2.5.0
 pyjwt==2.8.0
-bcrypt==4.0.1

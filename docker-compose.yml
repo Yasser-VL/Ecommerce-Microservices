@@ -1,10 +1,9 @@
-version: '3.8'
+name: ecommerce-microservices
 
 services:
   redis:
-    image: redis:alpine
-    ports:
-      - "6379:6379"
+    image: redis:7-alpine
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -13,70 +12,148 @@ services:
       start_period: 10s
 
   api-gateway:
-    image: nginx:alpine
+    image: nginx:1.27-alpine
+    restart: unless-stopped
     ports:
       - "8080:80"
     volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx_logs:/var/log/nginx
     depends_on:
-      - customer_service
-      - inventory_service
-      - order_service
-      - payment_service
-      - shipping_service
-      - notification_service
+      customer_service:
+        condition: service_healthy
+      inventory_service:
+        condition: service_healthy
+      order_service:
+        condition: service_healthy
+      payment_service:
+        condition: service_healthy
+      shipping_service:
+        condition: service_healthy
+      notification_service:
+        condition: service_healthy
 
   customer_service:
     build: ./customer_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./customer_service/data:/app/data
-    depends_on:
-      redis:
-        condition: service_healthy
+      - customer_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   inventory_service:
     build: ./inventory_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./inventory_service/data:/app/data
+      - inventory_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   order_service:
     build: ./order_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
+      REDIS_HOST: redis
+      CUSTOMER_SERVICE_URL: http://customer_service:8001
+      INVENTORY_SERVICE_URL: http://inventory_service:8002
+      PAYMENT_SERVICE_URL: http://payment_service:8003
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./order_service/data:/app/data
+      - order_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   payment_service:
     build: ./payment_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
+      REDIS_HOST: redis
     ports:
-      - "8003:8003"
+      - "127.0.0.1:8003:8003"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./payment_service/data:/app/data
+      - payment_data:/app/data
     depends_on:
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   shipping_service:
     build: ./shipping_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
+      REDIS_HOST: redis
     ports:
-      - "8004:8004"
+      - "127.0.0.1:8004:8004"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./shipping_service/data:/app/data
+      - shipping_data:/app/data
     depends_on:
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   notification_service:
     build: ./notification_service
+    restart: unless-stopped
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (copy .env.example)}
+      REDIS_HOST: redis
     ports:
-      - "8005:8005"
+      - "127.0.0.1:8005:8005"  # direct access for debugging only; clients use the gateway
     volumes:
-      - ./notification_service/data:/app/data
+      - notification_data:/app/data
     depends_on:
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  customer_data:
+  inventory_data:
+  order_data:
+  payment_data:
+  shipping_data:
+  notification_data:

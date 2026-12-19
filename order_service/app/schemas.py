@@ -1,24 +1,26 @@
-from pydantic import BaseModel
-from typing import Optional
 from datetime import datetime
 
-class OrderBase(BaseModel):
+from pydantic import BaseModel, Field
+
+
+class OrderCreate(BaseModel):
+    """What a client sends to place an order. The status is set by the service, never by the client."""
+
     customer_id: int
     product_id: int
-    quantity: int
-    status: str
+    quantity: int = Field(gt=0)
 
-class OrderCreate(OrderBase):
-    pass
 
-class OrderUpdate(OrderBase):
-    customer_id: Optional[int] = None
-    product_id: Optional[int] = None
-    quantity: Optional[int] = None
-    status: Optional[str] = None
+class OrderUpdate(BaseModel):
+    customer_id: int | None = None
+    product_id: int | None = None
+    quantity: int | None = Field(default=None, gt=0)
+    status: str | None = None
 
-class Order(OrderBase):
+
+class Order(OrderCreate):
     id: int
+    status: str
     created_date: datetime
 
     class Config:

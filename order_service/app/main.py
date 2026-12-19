@@ -1,36 +1,48 @@
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.security import HTTPBearer
+import os
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy.orm import Session
+
 from . import crud, models, schemas
 from .database import SessionLocal, engine
-import httpx
-import jwt
+from .events import log, start_consumer
+from .security import create_token, get_current_user, require_roles
 
-SECRET_KEY = "secret"
-ALGORITHM = "HS256"
+models.Base.metadata.create_all(bind=engine)
 
-security = HTTPBearer()
+CUSTOMER_URL = os.getenv("CUSTOMER_SERVICE_URL", "http://customer_service:8001")
+INVENTORY_URL = os.getenv("INVENTORY_SERVICE_URL", "http://inventory_service:8002")
+PAYMENT_URL = os.getenv("PAYMENT_SERVICE_URL", "http://payment_service:8003")
 
-def get_current_user(credentials: HTTPBearer = Depends(security)):
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        email: str = payload.get("sub")
-        role: str = payload.get("role")
-        if email is None:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        return {"email": email, "role": role}
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
 
-def require_role(required_role: str):
-    def role_checker(current_user = Depends(get_current_user)):
-        if current_user["role"] != required_role:
-            raise HTTPException(status_code=403, detail="Insufficient permissions")
-        return current_user
-    return role_checker
+def set_status_from_event(status: str):
+    """Build an event handler that moves the order named in the event to `status`."""
 
-app = FastAPI(title="Order Service", version="1.0.0")
+    def handler(event: dict) -> None:
+        db = SessionLocal()
+        try:
+            crud.update_order(db, event["order_id"], schemas.OrderUpdate(status=status))
+        finally:
+            db.close()
+
+    return handler
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    start_consumer(
+        {
+            "payment_completed": set_status_from_event("paid"),
+            "shipment_sent": set_status_from_event("shipped"),
+        }
+    )
+    yield
+
+
+app = FastAPI(title="Order Service", version="1.1.0", lifespan=lifespan)
+
 
 def get_db():
     db = SessionLocal()
@@ -39,78 +51,132 @@ def get_db():
     finally:
         db.close()
 
-@app.post("/orders/", response_model=schemas.Order)
-async def create_order_endpoint(order: schemas.OrderCreate, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
-    if current_user["role"] not in ["customer", "staff", "admin"]:
-        raise HTTPException(status_code=403, detail="Insufficient permissions")
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        # Step 1: Validate customer
-        try:
-            cust_resp = await client.get(f"http://customer_service:8001/customers/{order.customer_id}")
-            cust_resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
+
+def service_headers() -> dict:
+    """Short-lived token that lets this service call the others as a trusted internal caller."""
+    return {"Authorization": f"Bearer {create_token('order_service', 'service', expires_minutes=1)}"}
+
+
+async def call(client: httpx.AsyncClient, method: str, url: str, service: str, **kwargs) -> httpx.Response:
+    try:
+        return await client.request(method, url, **kwargs)
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=503, detail=f"{service} service unreachable: {exc.__class__.__name__}") from exc
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/orders/", response_model=schemas.Order, status_code=201)
+async def create_order_endpoint(
+    order: schemas.OrderCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("customer", "staff", "admin")),
+):
+    """Checkout: validate the customer, reserve stock, record the order, then request payment.
+
+    Shipping and notifications follow from the payment event; the order status moves
+    pending -> paid -> shipped as those events arrive.
+    """
+    if current_user["role"] == "customer" and order.customer_id != current_user["customer_id"]:
+        raise HTTPException(status_code=403, detail="Customers can only place orders for themselves")
+
+    async with httpx.AsyncClient(timeout=10.0, headers=service_headers()) as client:
+        # 1. The customer must exist.
+        resp = await call(client, "GET", f"{CUSTOMER_URL}/customers/{order.customer_id}", "Customer")
+        if resp.status_code == 404:
             raise HTTPException(status_code=400, detail="Invalid customer")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Customer service unreachable: {str(e)}")
+        resp.raise_for_status()
 
-        # Step 2: Validate & update inventory
-        try:
-            prod_resp = await client.get(f"http://inventory_service:8002/products/{order.product_id}")
-            prod_resp.raise_for_status()
-            product_data = prod_resp.json()
-            if product_data["stock"] < order.quantity:
-                raise HTTPException(status_code=400, detail="Insufficient stock")
-            update_data = {"stock": product_data["stock"] - order.quantity}
-            update_resp = await client.put(f"http://inventory_service:8002/products/{order.product_id}", json=update_data)
-            update_resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
+        # 2. The product must exist; its price decides the amount to charge.
+        resp = await call(client, "GET", f"{INVENTORY_URL}/products/{order.product_id}", "Inventory")
+        if resp.status_code == 404:
             raise HTTPException(status_code=400, detail="Invalid product")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Inventory service error: {str(e)}")
+        resp.raise_for_status()
+        price = resp.json()["price"]
 
-        # Step 3: Create payment
+        # 3. Reserve the stock atomically so concurrent orders cannot oversell.
+        resp = await call(
+            client,
+            "POST",
+            f"{INVENTORY_URL}/products/{order.product_id}/reserve",
+            "Inventory",
+            json={"quantity": order.quantity},
+        )
+        if resp.status_code == 409:
+            raise HTTPException(status_code=400, detail="Insufficient stock")
+        resp.raise_for_status()
+
+        # 4. Record the order and ask for payment. If payment cannot be requested, undo the reservation.
+        db_order = crud.create_order(db=db, order=order)
         try:
-            pay_data = {"order_id": 0, "amount": 100.0, "status": "pending"}
-            pay_resp = await client.post("http://payment_service:8003/payments/", json=pay_data)
-            pay_resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(status_code=500, detail="Payment failed")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Payment service unreachable: {str(e)}")
+            resp = await call(
+                client,
+                "POST",
+                f"{PAYMENT_URL}/payments/",
+                "Payment",
+                json={
+                    "order_id": db_order.id,
+                    "customer_id": order.customer_id,
+                    "amount": round(price * order.quantity, 2),
+                },
+            )
+            resp.raise_for_status()
+        except (HTTPException, httpx.HTTPStatusError):
+            crud.update_order(db, db_order.id, schemas.OrderUpdate(status="failed"))
+            try:
+                await call(
+                    client,
+                    "POST",
+                    f"{INVENTORY_URL}/products/{order.product_id}/release",
+                    "Inventory",
+                    json={"quantity": order.quantity},
+                )
+            except HTTPException:
+                log.error("Could not release stock for failed order %s; manual correction needed", db_order.id)
+            raise HTTPException(
+                status_code=502, detail="Payment could not be requested; the order was cancelled"
+            ) from None
 
-    db_order = crud.create_order(db=db, order=order)
     return db_order
 
+
 @app.get("/orders/", response_model=list[schemas.Order])
-def read_orders(skip: int = 0, limit: int = 100, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
+def read_orders(
+    skip: int = 0, limit: int = 100, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)
+):
     if current_user["role"] == "customer":
-        # Own orders (filter by customer_id)
-        return db.query(models.Order).filter(models.Order.customer_id == 2).offset(skip).limit(limit).all()  # Map email to ID
-    elif current_user["role"] == "staff":
-        return crud.get_orders(db=db, skip=skip, limit=limit)
+        return crud.get_orders_for_customer(db, current_user["customer_id"], skip=skip, limit=limit)
     return crud.get_orders(db=db, skip=skip, limit=limit)
 
+
 @app.get("/orders/{order_id}", response_model=schemas.Order)
-def read_order(order_id: int, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
-    if current_user["role"] == "customer":
-        db_order = db.query(models.Order).filter(models.Order.id == order_id, models.Order.customer_id == 2).first()
-    else:
-        db_order = crud.get_order(db=db, order_id=order_id)
-    if db_order is None:
+def read_order(order_id: int, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    db_order = crud.get_order(db=db, order_id=order_id)
+    if db_order is None or (current_user["role"] == "customer" and db_order.customer_id != current_user["customer_id"]):
         raise HTTPException(status_code=404, detail="Order not found")
     return db_order
 
+
 @app.put("/orders/{order_id}", response_model=schemas.Order)
-def update_order_endpoint(order_id: int, order: schemas.OrderUpdate, db: Session = Depends(get_db), current_user = Depends(get_current_user)):
-    if current_user["role"] not in ["staff", "admin"]:
-        raise HTTPException(status_code=403, detail="Insufficient permissions")
+def update_order_endpoint(
+    order_id: int,
+    order: schemas.OrderUpdate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("staff", "admin")),
+):
     db_order = crud.update_order(db=db, order_id=order_id, order=order)
     if db_order is None:
         raise HTTPException(status_code=404, detail="Order not found")
     return db_order
 
+
 @app.delete("/orders/{order_id}", response_model=schemas.Order)
-def delete_order_endpoint(order_id: int, db: Session = Depends(get_db), current_user = Depends(require_role("admin"))):
+def delete_order_endpoint(
+    order_id: int, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("admin"))
+):
     db_order = crud.delete_order(db=db, order_id=order_id)
     if db_order is None:
         raise HTTPException(status_code=404, detail="Order not found")

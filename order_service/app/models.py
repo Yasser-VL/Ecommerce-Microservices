@@ -1,6 +1,9 @@
-from sqlalchemy import Column, Integer, String, DateTime
-from app.database import Base
 from datetime import datetime
+
+from sqlalchemy import Column, DateTime, Integer, String
+
+from app.database import Base
+
 
 class Order(Base):
     __tablename__ = "orders"

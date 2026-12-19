@@ -1,6 +1,6 @@
 # E-Commerce Microservices Platform
 
-[![CI](https://github.com/Yasser-VL/ecommerce-microservices/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-VL/ecommerce-microservices/actions/workflows/ci.yml)
+[![CI](https://github.com/Yasser-VL/Ecommerce-Microservices/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-VL/Ecommerce-Microservices/actions/workflows/ci.yml)
 
 A containerised e-commerce backend made of six independent FastAPI services behind an Nginx API gateway. Services call each other over authenticated HTTP for checkout and react to each other through Redis pub/sub events afterwards.
 
@@ -65,8 +65,8 @@ A containerised e-commerce backend made of six independent FastAPI services behi
 Requirements: Docker with Compose.
 
 ```bash
-git clone https://github.com/Yasser-VL/ecommerce-microservices.git
-cd ecommerce-microservices
+git clone https://github.com/Yasser-VL/Ecommerce-Microservices.git
+cd Ecommerce-Microservices
 
 cp .env.example .env
 # edit .env: set SECRET_KEY and ADMIN_PASSWORD
